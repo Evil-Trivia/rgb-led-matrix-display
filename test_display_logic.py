@@ -148,6 +148,114 @@ class DisplayLogicTests(unittest.TestCase):
                     saved = json.load(fp)
                 self.assertEqual(saved, {'screen': 'clock', 'brightness': 72})
 
+    def test_mlb_team_ids_and_five_team_render(self):
+        self.assertEqual(len(pdc.MLB_TEAMS_BY_ID), 30)
+        self.assertEqual(pdc._mlb_team_info({'id': 143, 'name': 'Phillies'})[0], 'PHI')
+        self.assertEqual(pdc._mlb_team_info({'id': 144, 'name': 'Braves'})[0], 'ATL')
+        self.assertEqual(pdc._mlb_team_info({'id': 121, 'name': 'Mets'})[0], 'NYM')
+        self.assertEqual(pdc._mlb_team_info({'name': 'Nationals'})[0], 'WSH')
+        self.assertEqual(pdc._fmt_gb('6.0'), '6')
+        self.assertEqual(pdc._fmt_gb('1.5'), '1.5')
+        mat = pdc.MemoryMatrix()
+        disp = pdc.MatrixDisplay(mat)
+        mlb = pdc.MLBDisplay(disp)
+        mlb.standings = [
+            {'rank': i + 1, 'name': ab, 'color': (200, 40, 60), 'wins': 100 - i * 5, 'losses': 62 + i * 5,
+             'gb': '-' if i == 0 else str(i * 5), 'l10': '6-4', 'streak': 'W2' if i % 2 == 0 else 'L1', 'clinch': ''}
+            for i, ab in enumerate(('ATL', 'PHI', 'MIA', 'WSH', 'NYM'))
+        ]
+        for t in (0, 5, 10, 15):
+            mlb.render({'divisionId': 204, 'favoriteTeam': 'PHI', 'showExtras': True}, now_ts=t)
+            self.assertTrue(len(mat.last_canvas.pixels) > 80)
+
+    def test_nfl_parse_sort_and_render(self):
+        sample = {
+            'season': {'type': 2, 'year': 2026},
+            'week': {'number': 16},
+            'events': [
+                {
+                    'id': '1', 'date': '2026-12-27T18:00Z',
+                    'competitions': [{
+                        'competitors': [
+                            {'homeAway': 'away', 'team': {'abbreviation': 'NYG'}, 'score': '0'},
+                            {'homeAway': 'home', 'team': {'abbreviation': 'DAL'}, 'score': '0'},
+                        ],
+                        'status': {'type': {'state': 'pre', 'shortDetail': '12/27 - 1:00 PM EST'}},
+                    }],
+                },
+                {
+                    'id': '2', 'date': '2026-12-25T01:15Z',
+                    'competitions': [{
+                        'competitors': [
+                            {'homeAway': 'away', 'team': {'abbreviation': 'HOU'}, 'score': '14'},
+                            {'homeAway': 'home', 'team': {'abbreviation': 'PHI'}, 'score': '21'},
+                        ],
+                        'status': {'period': 3, 'displayClock': '4:12', 'type': {'state': 'in', 'shortDetail': '4:12 - 3rd'}},
+                        'situation': {'isRedZone': True},
+                    }],
+                },
+                {
+                    'id': '3', 'date': '2026-12-21T18:00Z',
+                    'competitions': [{
+                        'competitors': [
+                            {'homeAway': 'away', 'team': {'abbreviation': 'BUF'}, 'score': '24'},
+                            {'homeAway': 'home', 'team': {'abbreviation': 'NE'}, 'score': '17'},
+                        ],
+                        'status': {'type': {'state': 'post', 'shortDetail': 'Final'}},
+                    }],
+                },
+            ],
+        }
+        stype, wk, games = pdc.parse_espn_nfl_scoreboard(sample)
+        self.assertEqual((stype, wk, len(games)), (2, 16, 3))
+        ordered = pdc.sort_nfl_games(games, 'PHI')
+        self.assertEqual([g['id'] for g in ordered], ['2', '1', '3'])
+        mat = pdc.MemoryMatrix()
+        nfl = pdc.NFLDisplay(pdc.MatrixDisplay(mat))
+        nfl.games = games
+        nfl.week_label = 'NFL W16'
+        nfl.render({'favoriteTeam': 'PHI', 'mode': 'all'}, now_ts=10)
+        self.assertTrue(len(mat.last_canvas.pixels) > 100)
+        nfl.render({'favoriteTeam': 'PHI', 'mode': 'favorite'}, now_ts=10)
+        self.assertTrue(len(mat.last_canvas.pixels) > 80)
+
+    def test_calendar_timer_status_notification_and_animations(self):
+        import animations as anim_mod
+        mat = pdc.MemoryMatrix()
+        disp = pdc.MatrixDisplay(mat)
+        now_ms = 1_797_974_000_000
+
+        with tempfile.TemporaryDirectory() as td:
+            cp = os.path.join(td, 'cal.json')
+            with patch.object(pdc, 'CALENDAR_PATH', cp):
+                pdc.atomic_write_json(cp, {
+                    'configured': True,
+                    'events': [
+                        {'id': 'e1', 'title': 'Standup Sync', 'startMs': now_ms + 4 * 60_000, 'endMs': now_ms + 34 * 60_000, 'color': '#4f9cff'},
+                        {'id': 'e2', 'title': 'Trivia Prep', 'startMs': now_ms + 90 * 60_000, 'endMs': now_ms + 120 * 60_000, 'color': '#ffcc00'},
+                    ],
+                })
+                cal = pdc.CalendarDisplay(disp)
+                cal.render({'privacyMode': False}, scroll_tick=0, now_ts=now_ms / 1000)
+                self.assertTrue(len(mat.last_canvas.pixels) > 80)
+                rem = cal.check_reminder({'remindMinutes': 5, 'privacyMode': True}, now_ms)
+                self.assertIsNotNone(rem)
+                self.assertEqual(rem['body'], 'BUSY')
+                # Same event only reminds once.
+                self.assertIsNone(cal.check_reminder({'remindMinutes': 5, 'privacyMode': True}, now_ms + 1000))
+
+        pdc.render_timer(disp, {'label': 'FOCUS', 'totalSec': 1500, 'endAtMs': now_ms + 600_000, 'color': '#4f9cff'}, now_ts=now_ms / 1000)
+        self.assertTrue(len(mat.last_canvas.pixels) > 60)
+        pdc.render_desk_status(disp, {'title': 'ON AIR', 'subtitle': 'IN A CALL', 'color': '#ff3b30', 'pulse': True}, now_ts=now_ms / 1000)
+        self.assertTrue(len(mat.last_canvas.pixels) > 100)
+        pdc.render_notification_overlay(disp, {'id': 'n1', 'icon': 'trivia', 'title': 'HEADS UP', 'body': 'Coffee ready!', 'color': '#00ff78', 'durationSec': 30, 'createdAtMs': now_ms}, now_ms=now_ms + 500)
+        self.assertTrue(len(mat.last_canvas.pixels) > 100)
+
+        eng = anim_mod.AnimationEngine(seed=42)
+        for scene in anim_mod.SCENES:
+            eng.render(disp, {'scene': scene, 'showClock': True, 'line': 'A'}, line_colors=pdc.LINE_COLORS, draw_clock_overlay=pdc.draw_clock_corner_overlay)
+            self.assertTrue(len(mat.last_canvas.pixels) > 20, f'scene {scene} drew too few pixels')
+
 
 if __name__ == '__main__':
     unittest.main()

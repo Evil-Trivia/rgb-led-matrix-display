@@ -10,7 +10,7 @@ Reads live desired state written atomically by clock_agent.py at STATE_PATH
 as `daemon` with zero flicker during cloud sync or git updates.
 """
 
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import os
 import tempfile
@@ -21,6 +21,11 @@ from zoneinfo import ZoneInfo
 import requests
 from flask import Flask, jsonify, request
 from flask_cors import CORS
+
+try:
+    import animations as anim_mod
+except ImportError:
+    anim_mod = None
 
 try:
     from rgbmatrix import RGBMatrix, RGBMatrixOptions
@@ -36,12 +41,18 @@ TIMEZONE = ZoneInfo('America/New_York')
 STATE_PATH = os.environ.get('SUBWAY_CLOCK_STATE_PATH', '/tmp/subway_clock_state.json')
 RUNTIME_PATH = os.environ.get('SUBWAY_CLOCK_RUNTIME_PATH', '/tmp/subway_clock_runtime.json')
 REFRESH_TRIGGER_PATH = os.environ.get('SUBWAY_CLOCK_REFRESH_PATH', '/tmp/subway_clock_refresh')
+CALENDAR_PATH = os.environ.get('SUBWAY_CLOCK_CALENDAR_PATH', '/tmp/subway_clock_calendar.json')
 
 VALID_SCREENS = (
     'subway',
     'subway_fulton',
     'weather',
     'mlb',
+    'nfl',
+    'calendar',
+    'timer',
+    'desk_status',
+    'animation',
     'bus',
     'clock',
     'message',
@@ -52,7 +63,9 @@ DEFAULT_ROTATE_SCREENS = ['subway', 'subway_fulton', 'weather']
 STALE_SUBWAY_SEC = 180
 SUBWAY_REFRESH_SEC = 15
 WEATHER_REFRESH_SEC = 300
-MLB_REFRESH_SEC = 900
+MLB_REFRESH_SEC = 300
+NFL_REFRESH_SEC = 600
+NFL_LIVE_REFRESH_SEC = 90
 BUS_REFRESH_SEC = 45
 
 # Hardware configuration verified on graham-pi (Raspberry Pi 4 Model B Rev 1.5).
@@ -119,6 +132,10 @@ FONT = {
     "'": [[1],[1],[0],[0],[0]],
     '&': [[0,1,0],[1,0,1],[0,1,0],[1,0,1],[0,1,1]],
     '%': [[1,1,0,0,1],[1,1,0,1,0],[0,0,1,0,0],[0,1,0,1,1],[1,0,0,1,1]],
+    '@': [[0,1,1,1,0],[1,0,1,1,1],[1,0,1,0,1],[1,0,0,0,0],[0,1,1,1,0]],
+    '#': [[0,1,0,1,0],[1,1,1,1,1],[0,1,0,1,0],[1,1,1,1,1],[0,1,0,1,0]],
+    '=': [[0,0,0],[1,1,1],[0,0,0],[1,1,1],[0,0,0]],
+    '_': [[0,0,0],[0,0,0],[0,0,0],[0,0,0],[1,1,1]],
 }
 
 # Compact 3x5 font used for multi-line custom messages so ~15 chars fit per line.
@@ -171,6 +188,14 @@ FONT_3X5 = {
     "'": [[1],[1],[0],[0],[0]],
     '&': [[0,1,0],[1,0,1],[0,1,0],[1,0,1],[0,1,1]],
     '%': [[1,0,1],[0,0,1],[0,1,0],[1,0,0],[1,0,1]],
+    '@': [[1,1,1],[1,0,1],[1,1,1],[1,0,0],[1,1,1]],
+    '#': [[1,0,1],[1,1,1],[1,0,1],[1,1,1],[1,0,1]],
+    '(': [[0,1],[1,0],[1,0],[1,0],[0,1]],
+    ')': [[1,0],[0,1],[0,1],[0,1],[1,0]],
+    '_': [[0,0,0],[0,0,0],[0,0,0],[0,0,0],[1,1,1]],
+    '*': [[1,0,1],[0,1,0],[1,1,1],[0,1,0],[1,0,1]],
+    '=': [[0,0,0],[1,1,1],[0,0,0],[1,1,1],[0,0,0]],
+    '$': [[1,1,1],[1,0,0],[1,1,1],[0,0,1],[1,1,1]],
 }
 
 # MTA Official Line Colors
@@ -185,8 +210,31 @@ LINE_COLORS = {
     'B': (255, 80, 0), 'D': (255, 80, 0), 'F': (255, 80, 0), 'M': (255, 80, 0),
 }
 
+# Canonical MLB team IDs (statsapi.mlb.com/api/v1/teams?sportId=1) -> (abbr, LED-bright RGB)
+MLB_TEAMS_BY_ID = {
+    108: ('LAA', (220, 40, 60)),  109: ('AZ', (200, 45, 75)),   110: ('BAL', (255, 105, 20)),
+    111: ('BOS', (220, 40, 50)),  112: ('CHC', (35, 105, 235)), 113: ('CIN', (220, 35, 45)),
+    114: ('CLE', (225, 45, 65)),  115: ('COL', (155, 95, 225)), 116: ('DET', (255, 120, 30)),
+    117: ('HOU', (255, 125, 25)), 118: ('KC', (45, 125, 240)),  119: ('LAD', (30, 120, 255)),
+    120: ('WSH', (215, 35, 50)),  121: ('NYM', (255, 115, 25)), 133: ('ATH', (45, 175, 85)),
+    134: ('PIT', (255, 200, 25)), 135: ('SD', (255, 195, 45)),  136: ('SEA', (25, 185, 180)),
+    137: ('SF', (255, 105, 30)),  138: ('STL', (225, 35, 55)),  139: ('TB', (95, 165, 255)),
+    140: ('TEX', (40, 100, 235)), 141: ('TOR', (40, 130, 245)), 142: ('MIN', (215, 50, 75)),
+    143: ('PHI', (235, 35, 55)),  144: ('ATL', (220, 35, 65)),  145: ('CWS', (185, 195, 205)),
+    146: ('MIA', (25, 185, 235)), 147: ('NYY', (155, 175, 215)),158: ('MIL', (255, 195, 35)),
+}
+MLB_ABBR_TO_ID = {abbr: tid for tid, (abbr, _) in MLB_TEAMS_BY_ID.items()}
+MLB_SHORT_ABBR = {
+    'Angels': 'LAA', 'D-backs': 'AZ', 'Diamondbacks': 'AZ', 'Orioles': 'BAL', 'Red Sox': 'BOS',
+    'Cubs': 'CHC', 'Reds': 'CIN', 'Guardians': 'CLE', 'Rockies': 'COL', 'Tigers': 'DET',
+    'Astros': 'HOU', 'Royals': 'KC', 'Dodgers': 'LAD', 'Nationals': 'WSH', 'Mets': 'NYM',
+    'Athletics': 'ATH', 'Pirates': 'PIT', 'Padres': 'SD', 'Mariners': 'SEA', 'Giants': 'SF',
+    'Cardinals': 'STL', 'Rays': 'TB', 'Rangers': 'TEX', 'Blue Jays': 'TOR', 'Twins': 'MIN',
+    'Phillies': 'PHI', 'Braves': 'ATL', 'White Sox': 'CWS', 'Marlins': 'MIA', 'Yankees': 'NYY',
+    'Brewers': 'MIL',
+}
 MLB_ABBR = {
-    'Arizona Diamondbacks': 'ARI', 'Atlanta Braves': 'ATL', 'Baltimore Orioles': 'BAL',
+    'Arizona Diamondbacks': 'AZ', 'Atlanta Braves': 'ATL', 'Baltimore Orioles': 'BAL',
     'Boston Red Sox': 'BOS', 'Chicago Cubs': 'CHC', 'Chicago White Sox': 'CWS',
     'Cincinnati Reds': 'CIN', 'Cleveland Guardians': 'CLE', 'Colorado Rockies': 'COL',
     'Detroit Tigers': 'DET', 'Houston Astros': 'HOU', 'Kansas City Royals': 'KC',
@@ -197,6 +245,31 @@ MLB_ABBR = {
     'San Francisco Giants': 'SF', 'Seattle Mariners': 'SEA', 'St. Louis Cardinals': 'STL',
     'Tampa Bay Rays': 'TB', 'Texas Rangers': 'TEX', 'Toronto Blue Jays': 'TOR',
     'Washington Nationals': 'WSH',
+}
+
+# LED-readable accent colors for all 32 NFL teams (ESPN abbreviations)
+NFL_COLORS = {
+    'ARI': (210, 40, 65),  'ATL': (225, 35, 55),  'BAL': (135, 75, 225), 'BUF': (35, 110, 240),
+    'CAR': (20, 165, 245), 'CHI': (255, 105, 30), 'CIN': (255, 95, 25),  'CLE': (255, 100, 20),
+    'DAL': (110, 160, 235),'DEN': (255, 100, 25), 'DET': (20, 150, 245), 'GB': (50, 180, 75),
+    'HOU': (220, 40, 60),  'IND': (40, 105, 235), 'JAX': (20, 175, 185), 'KC': (235, 35, 45),
+    'LV': (185, 190, 200), 'LAC': (30, 165, 255), 'LAR': (40, 110, 255), 'MIA': (20, 195, 195),
+    'MIN': (155, 70, 235), 'NE': (215, 40, 55),   'NO': (225, 190, 95),  'NYG': (40, 95, 235),
+    'NYJ': (35, 180, 95),  'PHI': (25, 175, 130), 'PIT': (255, 200, 20), 'SF': (220, 40, 45),
+    'SEA': (105, 215, 45), 'TB': (230, 40, 45),   'TEN': (75, 165, 240), 'WSH': (195, 55, 70),
+    'WAS': (195, 55, 70),
+}
+
+NOTIF_ICONS = {
+    'bell': [[0,0,1,0,0],[0,1,1,1,0],[0,1,1,1,0],[1,1,1,1,1],[0,0,1,0,0]],
+    'calendar': [[0,1,0,1,0],[1,1,1,1,1],[1,0,0,0,1],[1,0,1,0,1],[1,1,1,1,1]],
+    'trivia': [[0,1,1,1,0],[1,1,1,1,1],[1,0,1,0,1],[1,1,0,1,1],[0,1,1,1,0]],
+    'chat': [[1,1,1,1,1],[1,0,0,0,1],[1,1,1,1,1],[0,1,0,0,0],[1,0,0,0,0]],
+    'alert': [[0,0,1,0,0],[0,1,1,1,0],[0,1,0,1,0],[1,1,1,1,1],[0,0,0,0,0]],
+    'trophy': [[1,1,1,1,1],[0,1,1,1,0],[0,0,1,0,0],[0,0,1,0,0],[0,1,1,1,0]],
+    'coffee': [[0,1,0,1,0],[1,1,1,1,0],[1,1,1,1,1],[1,1,1,1,0],[0,1,1,0,0]],
+    'mail': [[1,1,1,1,1],[1,1,0,1,1],[1,0,1,0,1],[1,0,0,0,1],[1,1,1,1,1]],
+    'check': [[0,0,0,0,1],[0,0,0,1,0],[1,0,1,0,0],[0,1,0,0,0],[0,0,0,0,0]],
 }
 
 MLB_DIVISIONS = {
@@ -252,6 +325,52 @@ def default_state():
         },
         'mlb': {
             'divisionId': 204,
+            'favoriteTeam': '',
+            'showExtras': True,
+            'showFavGame': True,
+        },
+        'nfl': {
+            'favoriteTeam': '',
+            'mode': 'all',
+            'slideSeconds': 6,
+        },
+        'calendar': {
+            'privacyMode': False,
+            'remindMinutes': 5,
+            'version': 0,
+        },
+        'timer': {
+            'mode': 'duration',
+            'label': 'FOCUS',
+            'color': '#4f9cff',
+            'totalSec': 1500,
+            'endAtMs': 0,
+            'paused': False,
+            'remainingSec': 1500,
+        },
+        'deskStatus': {
+            'preset': 'on_air',
+            'title': 'ON AIR',
+            'subtitle': 'IN A CALL',
+            'color': '#ff3b30',
+            'pulse': True,
+        },
+        'animation': {
+            'scene': 'ny_skyline',
+            'speed': 'normal',
+            'color': '#00ff78',
+            'line': 'A',
+            'showClock': True,
+        },
+        'notification': {
+            'id': '',
+            'icon': 'bell',
+            'title': '',
+            'body': '',
+            'color': '#4f9cff',
+            'durationSec': 30,
+            'createdAtMs': 0,
+            'dismissed': False,
         },
         'bus': {
             'label': 'M15',
@@ -290,6 +409,8 @@ def merge_state(base, override):
             out[k] = merge_state(out[k], v)
         elif k == 'pixels' and isinstance(v, dict):
             out[k] = v
+        elif k == 'notification' and isinstance(v, dict):
+            out[k] = merge_state(default_state()['notification'], v)
         elif v is not None:
             out[k] = v
     if out.get('screen') not in VALID_SCREENS:
@@ -525,6 +646,11 @@ class MatrixDisplay:
         if 0 <= x < MATRIX_WIDTH and 0 <= y < MATRIX_HEIGHT:
             self.canvas.SetPixel(int(x), int(y), int(r), int(g), int(b))
 
+    def fill_rect(self, x, y, w, h, r, g, b):
+        for py in range(int(y), int(y) + int(h)):
+            for px in range(int(x), int(x) + int(w)):
+                self.set_pixel(px, py, r, g, b)
+
     def draw_text(self, text, x, y, r, g, b, font=FONT):
         current_x = int(x)
         for char in str(text).upper():
@@ -726,14 +852,94 @@ class WeatherDisplay:
         self.display.show()
 
 
+def _boost_hex_color(raw_hex, fallback=(140, 175, 225)):
+    r, g, b = parse_hex_color(raw_hex, fallback)
+    lum = 0.299 * r + 0.587 * g + 0.114 * b
+    if lum < 75 and (r or g or b):
+        scale = 115.0 / max(18.0, lum)
+        return (min(255, int(r * scale)), min(255, int(g * scale)), min(255, int(b * scale)))
+    return (r, g, b)
+
+
+def _fmt_gb(raw):
+    s = str(raw if raw is not None else '-').strip()
+    if not s or s == '-':
+        return '-'
+    if s.endswith('.0'):
+        return s[:-2]
+    return s
+
+
+def _mlb_team_info(team_obj):
+    tid = (team_obj or {}).get('id')
+    if tid in MLB_TEAMS_BY_ID:
+        return MLB_TEAMS_BY_ID[tid]
+    name = str((team_obj or {}).get('name') or '').strip()
+    abbr = MLB_ABBR.get(name) or MLB_SHORT_ABBR.get(name) or name[:3].upper()
+    if abbr in MLB_ABBR_TO_ID:
+        return MLB_TEAMS_BY_ID[MLB_ABBR_TO_ID[abbr]]
+    return (abbr, (140, 180, 225))
+
+
+def _fmt_short_time(dt):
+    h = dt.hour % 12 or 12
+    ap = 'A' if dt.hour < 12 else 'P'
+    return f'{h}:{dt.minute:02d}{ap}'
+
+
 class MLBDisplay:
     def __init__(self, display):
         self.display = display
         self.standings = None
+        self.fav_game = None
         self.season = datetime.now(TIMEZONE).year
         self.last_ok_ts = 0.0
         self.last_error = ''
         self.lock = threading.Lock()
+
+    def _fetch_fav_game(self, fav_abbr, now_dt):
+        tid = MLB_ABBR_TO_ID.get(str(fav_abbr or '').upper())
+        if not tid:
+            return None
+        try:
+            start = (now_dt - timedelta(hours=4)).strftime('%Y-%m-%d')
+            end = (now_dt + timedelta(days=3)).strftime('%Y-%m-%d')
+            url = (
+                f'https://statsapi.mlb.com/api/v1/schedule?sportId=1&teamId={tid}'
+                f'&startDate={start}&endDate={end}&hydrate=linescore'
+            )
+            r = requests.get(url, timeout=10)
+            r.raise_for_status()
+            for day in r.json().get('dates') or []:
+                for g in day.get('games') or []:
+                    st = g.get('status') or {}
+                    abstract = str(st.get('abstractGameState') or '')
+                    teams = g.get('teams') or {}
+                    aw = teams.get('away') or {}
+                    hm = teams.get('home') or {}
+                    a_abbr, a_col = _mlb_team_info(aw.get('team'))
+                    h_abbr, h_col = _mlb_team_info(hm.get('team'))
+                    ls = g.get('linescore') or {}
+                    inning = ''
+                    if abstract == 'Live':
+                        half = 'T' if str(ls.get('inningHalf') or '').lower().startswith('t') else 'B'
+                        inning = f'{half}{ls.get("currentInning", "")}'
+                    elif abstract == 'Final':
+                        inning = 'FINAL'
+                    else:
+                        gd = g.get('gameDate')
+                        if gd:
+                            dt = datetime.fromisoformat(str(gd).replace('Z', '+00:00')).astimezone(TIMEZONE)
+                            inning = f'{dt.strftime("%a").upper()[:3]} {_fmt_short_time(dt)}'
+                    return {
+                        'state': 'in' if abstract == 'Live' else 'post' if abstract == 'Final' else 'pre',
+                        'away': a_abbr, 'awayColor': a_col, 'awayScore': aw.get('score'),
+                        'home': h_abbr, 'homeColor': h_col, 'homeScore': hm.get('score'),
+                        'detail': inning,
+                    }
+        except Exception as e:
+            print(f'MLB fav game error: {e}')
+        return None
 
     def fetch_standings(self, cfg):
         try:
@@ -741,8 +947,10 @@ class MLBDisplay:
         except Exception:
             div_id = 204
         _, league_id = MLB_DIVISIONS.get(div_id, ('NL EAST', 104))
-        year = datetime.now(TIMEZONE).year
-        for season in (year, year - 1):
+        now_dt = datetime.now(TIMEZONE)
+        fav = str(cfg.get('favoriteTeam') or '').upper().strip()
+        fav_game = self._fetch_fav_game(fav, now_dt) if (fav and cfg.get('showFavGame', True)) else None
+        for season in (now_dt.year, now_dt.year - 1):
             try:
                 url = (
                     f'https://statsapi.mlb.com/api/v1/standings?leagueId={league_id}'
@@ -754,15 +962,25 @@ class MLBDisplay:
                 div = next((rec for rec in records if rec.get('division', {}).get('id') == div_id), None)
                 if div and div.get('teamRecords'):
                     rows = []
-                    for team in div['teamRecords'][:3]:
-                        name = team['team']['name']
+                    for idx, team in enumerate(div['teamRecords'][:5]):
+                        abbr, col = _mlb_team_info(team.get('team'))
+                        splits = (team.get('records') or {}).get('splitRecords') or []
+                        l10_rec = next((s for s in splits if s.get('type') == 'lastTen'), None)
+                        l10 = f'{l10_rec["wins"]}-{l10_rec["losses"]}' if l10_rec else '-'
                         rows.append({
-                            'name': MLB_ABBR.get(name, name[:3].upper()),
-                            'wins': team['wins'],
-                            'losses': team['losses'],
+                            'rank': idx + 1,
+                            'name': abbr,
+                            'color': col,
+                            'wins': int(team.get('wins', 0)),
+                            'losses': int(team.get('losses', 0)),
+                            'gb': _fmt_gb(team.get('divisionGamesBack')),
+                            'l10': l10,
+                            'streak': str((team.get('streak') or {}).get('streakCode') or '-').upper()[:3],
+                            'clinch': str(team.get('clinchIndicator') or '').upper()[:1],
                         })
                     with self.lock:
                         self.standings = rows
+                        self.fav_game = fav_game
                         self.season = season
                         self.last_ok_ts = time.time()
                         self.last_error = ''
@@ -775,32 +993,648 @@ class MLBDisplay:
                 print(f'MLB {season} ERROR: {e}')
         return False
 
-    def render(self, cfg):
+    def render(self, cfg, now_ts=None):
         self.display.clear()
+        now = time.time() if now_ts is None else float(now_ts)
         try:
             div_id = int(cfg.get('divisionId', 204))
         except Exception:
             div_id = 204
         title, _ = MLB_DIVISIONS.get(div_id, ('NL EAST', 104))
+        fav = str(cfg.get('favoriteTeam') or '').upper().strip()
+        show_extras = bool(cfg.get('showExtras', True))
         with self.lock:
             rows = list(self.standings) if self.standings else None
+            fav_game = dict(self.fav_game) if self.fav_game else None
+            season = self.season
             last_err = self.last_error
-        self.display.draw_text(title, max(0, (MATRIX_WIDTH - text_width(title)) // 2), 0, 255, 100, 100)
+
         if not rows:
+            self.display.draw_text(title, 1, 1, 255, 110, 110, font=FONT_3X5)
             msg = 'OFFLINE' if last_err else 'LOAD...'
             self.display.draw_text(msg, 8, 14, 255, 200, 60)
             self.display.draw_status_dot(error=bool(last_err))
             self.display.show()
             return
-        for idx, team in enumerate(rows[:3]):
-            y = 9 + (idx * 7)
-            color = (100, 255, 100) if idx == 0 else (180, 180, 200)
-            self.display.draw_text(team['name'], 0, y, *color)
-            self.display.draw_text(str(team['wins']), 22, y, 100, 200, 255)
-            self.display.draw_text('-', 40, y, 120, 120, 130)
-            self.display.draw_text(str(team['losses']), 45, y, 255, 150, 100)
+
+        # Build slide sequence: W-L/GB (1-4), W-L/GB (2-5), optional L10/STRK, optional fav game
+        slides = [('gb', 0)]
+        if len(rows) > 4:
+            slides.append(('gb', 1))
+        if show_extras:
+            slides.append(('l10', 0))
+            if len(rows) > 4:
+                slides.append(('l10', 1))
+        if fav_game and cfg.get('showFavGame', True):
+            slides.append(('game', 0))
+        slide_idx = int(now // 5) % len(slides)
+        kind, offset = slides[slide_idx]
+
+        if kind == 'game' and fav_game:
+            _render_featured_game(self.display, 'MLB', fav_game, now)
+            self.display.draw_status_dot(error=bool(last_err))
+            self.display.show()
+            return
+
+        self.display.draw_text(title, 0, 0, 255, 105, 105, font=FONT_3X5)
+        tag = 'L10/ST' if kind == 'l10' else f"'{str(season)[-2:]} GB"
+        tw = text_width(tag, FONT_3X5)
+        self.display.draw_text(tag, max(0, MATRIX_WIDTH - tw - 1), 0, 130, 165, 200, font=FONT_3X5)
+        self.display.fill_rect(0, 6, MATRIX_WIDTH, 1, 32, 42, 58)
+
+        visible = rows[offset:offset + 4]
+        for idx, team in enumerate(visible):
+            y = 8 + idx * 6
+            is_fav = bool(fav and team['name'] == fav)
+            if is_fav:
+                self.display.fill_rect(0, y - 1, MATRIX_WIDTH, 6, 36, 30, 10)
+            tc = team.get('color') or (120, 170, 220)
+            self.display.fill_rect(0, y, 2, 5, *tc)
+            name_col = (255, 225, 95) if is_fav else ((120, 245, 155) if team['rank'] == 1 else (215, 222, 232))
+            self.display.draw_text(team['name'], 3, y, *name_col, font=FONT_3X5)
+            if kind == 'l10':
+                l10 = team['l10']
+                self.display.draw_text(l10, 20, y, 160, 200, 240, font=FONT_3X5)
+                sk = team['streak']
+                sc = (95, 240, 120) if sk.startswith('W') else ((255, 95, 85) if sk.startswith('L') else (160, 165, 175))
+                sw = text_width(sk, FONT_3X5)
+                self.display.draw_text(sk, max(0, MATRIX_WIDTH - sw - 1), y, *sc, font=FONT_3X5)
+            else:
+                rec = f"{team['wins']}-{team['losses']}"
+                self.display.draw_text(rec, 18, y, 165, 210, 250, font=FONT_3X5)
+                gb = team['gb']
+                gc = (110, 245, 145) if gb == '-' else (175, 182, 195)
+                gw = text_width(gb, FONT_3X5)
+                self.display.draw_text(gb, max(0, MATRIX_WIDTH - gw - 1), y, *gc, font=FONT_3X5)
+
         self.display.draw_status_dot(error=bool(last_err))
         self.display.show()
+
+
+def _render_featured_game(display, league_tag, g, now):
+    state = g.get('state', 'pre')
+    display.draw_text(league_tag, 1, 1, 140, 190, 255, font=FONT_3X5)
+    badge = 'LIVE' if state == 'in' else ('FINAL' if state == 'post' else 'NEXT')
+    bc = (255, 75, 65) if state == 'in' else ((165, 175, 190) if state == 'post' else (90, 230, 150))
+    bw = text_width(badge, FONT_3X5)
+    display.draw_text(badge, MATRIX_WIDTH - bw - 1, 1, *bc, font=FONT_3X5)
+    if state == 'in' and int(now * 2) % 2 == 0:
+        display.set_pixel(MATRIX_WIDTH - bw - 3, 3, 255, 60, 50)
+    display.fill_rect(0, 7, MATRIX_WIDTH, 1, 36, 46, 64)
+
+    a_col = g.get('awayColor') or (120, 170, 230)
+    h_col = g.get('homeColor') or (120, 170, 230)
+    a_sc = g.get('awayScore')
+    h_sc = g.get('homeScore')
+    # Away row
+    display.fill_rect(1, 10, 3, 5, *a_col)
+    display.draw_text(g['away'], 6, 10, 235, 240, 248)
+    if state != 'pre' and a_sc is not None:
+        win = h_sc is not None and int(a_sc) > int(h_sc)
+        sc_col = (255, 235, 110) if win else (175, 185, 200)
+        s = str(a_sc)
+        display.draw_text(s, MATRIX_WIDTH - text_width(s) - 2, 10, *sc_col)
+    # Home row
+    display.fill_rect(1, 18, 3, 5, *h_col)
+    display.draw_text(g['home'], 6, 18, 235, 240, 248)
+    if state != 'pre' and h_sc is not None:
+        win = a_sc is not None and int(h_sc) > int(a_sc)
+        sc_col = (255, 235, 110) if win else (175, 185, 200)
+        s = str(h_sc)
+        display.draw_text(s, MATRIX_WIDTH - text_width(s) - 2, 18, *sc_col)
+    # Bottom detail (kickoff / quarter & clock)
+    detail = str(g.get('detail') or '').upper()[:16]
+    dw = text_width(detail, FONT_3X5)
+    dc = (255, 145, 70) if g.get('isRedZone') else (155, 210, 255)
+    display.draw_text(detail, max(0, (MATRIX_WIDTH - dw) // 2), 26, *dc, font=FONT_3X5)
+
+
+def parse_espn_nfl_scoreboard(data):
+    season = (data or {}).get('season') or {}
+    stype = int(season.get('type') or 2)
+    week_num = int(((data or {}).get('week') or {}).get('number') or 0)
+    games = []
+    for ev in (data or {}).get('events') or []:
+        comps = ev.get('competitions') or []
+        if not comps:
+            continue
+        comp = comps[0]
+        competitors = comp.get('competitors') or []
+        away = next((c for c in competitors if c.get('homeAway') == 'away'), None)
+        home = next((c for c in competitors if c.get('homeAway') == 'home'), None)
+        if not away or not home:
+            continue
+        a_team = away.get('team') or {}
+        h_team = home.get('team') or {}
+        a_abbr = str(a_team.get('abbreviation') or 'AWY').upper()[:3]
+        h_abbr = str(h_team.get('abbreviation') or 'HME').upper()[:3]
+        a_col = NFL_COLORS.get(a_abbr) or _boost_hex_color(a_team.get('color'))
+        h_col = NFL_COLORS.get(h_abbr) or _boost_hex_color(h_team.get('color'))
+        st = comp.get('status') or {}
+        st_type = st.get('type') or {}
+        state = str(st_type.get('state') or 'pre').lower()
+        if state not in ('pre', 'in', 'post'):
+            state = 'pre'
+        kick_ts = 0.0
+        day_lbl = 'TBD'
+        time_lbl = ''
+        raw_date = ev.get('date')
+        if raw_date:
+            try:
+                dt = datetime.fromisoformat(str(raw_date).replace('Z', '+00:00')).astimezone(TIMEZONE)
+                kick_ts = dt.timestamp()
+                day_lbl = dt.strftime('%a').upper()[:3]
+                time_lbl = _fmt_short_time(dt)
+            except Exception:
+                pass
+        period = int(st.get('period') or 0)
+        clock = str(st.get('displayClock') or '')
+        short_detail = str(st_type.get('shortDetail') or '')
+        if state == 'in':
+            if 'half' in short_detail.lower():
+                top_lbl, bot_lbl = 'HALF', ''
+            elif period > 4:
+                top_lbl, bot_lbl = 'OT', clock
+            else:
+                top_lbl, bot_lbl = f'Q{period or 1}', clock
+            detail = f'{top_lbl} {bot_lbl}'.strip()
+        elif state == 'post':
+            top_lbl = 'FINAL'
+            bot_lbl = 'OT' if 'ot' in short_detail.lower() else ''
+            detail = f'{top_lbl} {bot_lbl}'.strip()
+        else:
+            top_lbl, bot_lbl = day_lbl, time_lbl
+            detail = f'{day_lbl} {time_lbl}'.strip()
+        sit = comp.get('situation') or {}
+        is_rz = bool(state == 'in' and sit.get('isRedZone'))
+        try:
+            a_score = int(away.get('score')) if state != 'pre' else None
+        except Exception:
+            a_score = None
+        try:
+            h_score = int(home.get('score')) if state != 'pre' else None
+        except Exception:
+            h_score = None
+        games.append({
+            'id': str(ev.get('id') or f'{a_abbr}_{h_abbr}'),
+            'away': a_abbr, 'awayColor': a_col, 'awayScore': a_score,
+            'home': h_abbr, 'homeColor': h_col, 'homeScore': h_score,
+            'state': state, 'kickTs': kick_ts,
+            'topLabel': top_lbl, 'botLabel': bot_lbl, 'detail': detail,
+            'isRedZone': is_rz,
+        })
+    return stype, week_num, games
+
+
+def sort_nfl_games(games, favorite_team=''):
+    fav = str(favorite_team or '').upper().strip()
+    rank_state = {'in': 0, 'pre': 1, 'post': 2}
+    return sorted(
+        games,
+        key=lambda g: (
+            0 if (fav and (g['away'] == fav or g['home'] == fav)) else 1,
+            rank_state.get(g['state'], 3),
+            g.get('kickTs') or 0.0,
+        ),
+    )
+
+
+class NFLDisplay:
+    BASE_URL = 'https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard'
+
+    def __init__(self, display):
+        self.display = display
+        self.games = []
+        self.week_label = 'NFL'
+        self.has_live = False
+        self.last_ok_ts = 0.0
+        self.last_error = ''
+        self.lock = threading.Lock()
+
+    def fetch_games(self):
+        try:
+            r = requests.get(self.BASE_URL, timeout=10)
+            r.raise_for_status()
+            stype, week_num, games = parse_espn_nfl_scoreboard(r.json())
+            # If every game in the current week is already final, peek at the next week
+            # so upcoming kickoff times appear right away on Tue/Wed.
+            if games and all(g['state'] == 'post' for g in games):
+                nxt_params = None
+                if stype == 2 and 1 <= week_num < 18:
+                    nxt_params = f'?seasontype=2&week={week_num + 1}'
+                elif stype == 2 and week_num == 18:
+                    nxt_params = '?seasontype=3&week=1'
+                elif stype == 3 and 1 <= week_num < 5:
+                    nxt_params = f'?seasontype=3&week={week_num + 1}'
+                if nxt_params:
+                    try:
+                        r2 = requests.get(self.BASE_URL + nxt_params, timeout=10)
+                        if r2.ok:
+                            st2, wk2, g2 = parse_espn_nfl_scoreboard(r2.json())
+                            if g2:
+                                stype, week_num, games = st2, wk2, g2
+                    except Exception:
+                        pass
+            if stype == 3:
+                lbl = 'NFL SB' if week_num == 5 else f'NFL P{week_num}'
+            elif stype == 1:
+                lbl = f'NFL PR{week_num}'
+            else:
+                lbl = f'NFL W{week_num}' if week_num else 'NFL'
+            with self.lock:
+                self.games = games
+                self.week_label = lbl
+                self.has_live = any(g['state'] == 'in' for g in games)
+                self.last_ok_ts = time.time()
+                self.last_error = ''
+            print(f'{lbl}: {len(games)} games (live={self.has_live})')
+            return True
+        except Exception as e:
+            err = str(e)[:120]
+            with self.lock:
+                self.last_error = err
+            print(f'NFL ERROR: {err}')
+            return False
+
+    def render(self, cfg, now_ts=None):
+        self.display.clear()
+        now = time.time() if now_ts is None else float(now_ts)
+        fav = str(cfg.get('favoriteTeam') or '').upper().strip()
+        mode = str(cfg.get('mode') or 'all').lower().strip()
+        try:
+            slide_sec = max(3, min(30, int(cfg.get('slideSeconds') or 6)))
+        except Exception:
+            slide_sec = 6
+
+        with self.lock:
+            raw_games = list(self.games)
+            week_lbl = self.week_label
+            last_err = self.last_error
+
+        if not raw_games:
+            self.display.draw_text('NFL', 1, 1, 120, 190, 255, font=FONT_3X5)
+            msg = 'OFFLINE' if last_err else 'NO GAMES'
+            x = max(0, (MATRIX_WIDTH - text_width(msg, FONT_3X5)) // 2)
+            self.display.draw_text(msg, x, 14, 255, 200, 80, font=FONT_3X5)
+            self.display.draw_status_dot(error=bool(last_err))
+            self.display.show()
+            return
+
+        ordered = sort_nfl_games(raw_games, fav)
+        if mode == 'favorite' and fav:
+            match = next((g for g in ordered if g['away'] == fav or g['home'] == fav), None)
+            if match:
+                _render_featured_game(self.display, week_lbl, match, now)
+                self.display.draw_status_dot(error=bool(last_err))
+                self.display.show()
+                return
+        if mode == 'upcoming':
+            up = [g for g in ordered if g['state'] in ('in', 'pre')]
+            if up:
+                ordered = up
+
+        pages = [ordered[i:i + 2] for i in range(0, len(ordered), 2)]
+        page_idx = int(now // slide_sec) % len(pages)
+        pair = pages[page_idx]
+
+        self.display.draw_text(week_lbl, 0, 0, 100, 205, 255, font=FONT_3X5)
+        pg_str = f'{page_idx + 1}/{len(pages)}'
+        self.display.draw_text(pg_str, MATRIX_WIDTH - text_width(pg_str, FONT_3X5) - 1, 0, 140, 155, 175, font=FONT_3X5)
+        self.display.fill_rect(0, 6, MATRIX_WIDTH, 1, 32, 42, 58)
+
+        for gi, g in enumerate(pair):
+            base_y = 8 if gi == 0 else 21
+            if gi == 1:
+                self.display.fill_rect(0, 19, MATRIX_WIDTH, 1, 24, 30, 42)
+            is_fav_g = bool(fav and (g['away'] == fav or g['home'] == fav))
+            if is_fav_g:
+                self.display.fill_rect(0, base_y - 1, MATRIX_WIDTH, 12, 24, 24, 12)
+            state = g['state']
+            a_sc, h_sc = g['awayScore'], g['homeScore']
+            a_win = state != 'pre' and a_sc is not None and h_sc is not None and a_sc > h_sc
+            h_win = state != 'pre' and a_sc is not None and h_sc is not None and h_sc > a_sc
+
+            # Away
+            self.display.fill_rect(0, base_y, 2, 5, *g['awayColor'])
+            a_tc = (255, 230, 105) if (fav and g['away'] == fav) else (220, 226, 236)
+            self.display.draw_text(g['away'], 3, base_y, *a_tc, font=FONT_3X5)
+            if state != 'pre' and a_sc is not None:
+                self.display.draw_text(str(a_sc), 18, base_y, *( (255, 240, 130) if a_win else (165, 175, 190) ), font=FONT_3X5)
+            # Home
+            hy = base_y + 6
+            self.display.fill_rect(0, hy, 2, 5, *g['homeColor'])
+            h_tc = (255, 230, 105) if (fav and g['home'] == fav) else (220, 226, 236)
+            self.display.draw_text(g['home'], 3, hy, *h_tc, font=FONT_3X5)
+            if state != 'pre' and h_sc is not None:
+                self.display.draw_text(str(h_sc), 18, hy, *( (255, 240, 130) if h_win else (165, 175, 190) ), font=FONT_3X5)
+
+            # Right-aligned kickoff / live / final status
+            top_l = g['topLabel']
+            bot_l = g['botLabel']
+            top_c = (255, 95, 70) if g['isRedZone'] else ((90, 240, 145) if state == 'in' else ((155, 165, 180) if state == 'post' else (255, 210, 95)))
+            bot_c = (200, 225, 255) if state != 'post' else (140, 150, 165)
+            tw1 = text_width(top_l, FONT_3X5)
+            self.display.draw_text(top_l, MATRIX_WIDTH - tw1 - 1, base_y, *top_c, font=FONT_3X5)
+            if state == 'in' and int(now * 2) % 2 == 0:
+                self.display.set_pixel(MATRIX_WIDTH - tw1 - 3, base_y + 2, 255, 70, 55)
+            if bot_l:
+                tw2 = text_width(bot_l, FONT_3X5)
+                self.display.draw_text(bot_l, MATRIX_WIDTH - tw2 - 1, hy, *bot_c, font=FONT_3X5)
+
+        self.display.draw_status_dot(error=bool(last_err))
+        self.display.show()
+
+
+class CalendarDisplay:
+    def __init__(self, display):
+        self.display = display
+        self.events = []
+        self.configured = False
+        self.last_mtime = 0.0
+        self.last_error = ''
+        self.reminded_ids = set()
+        self.lock = threading.Lock()
+
+    def reload_file(self):
+        try:
+            st = os.stat(CALENDAR_PATH)
+        except OSError:
+            return False
+        if st.st_mtime <= self.last_mtime:
+            return False
+        try:
+            with open(CALENDAR_PATH, 'r', encoding='utf-8') as fp:
+                raw = json.load(fp)
+            with self.lock:
+                self.events = raw.get('events') if isinstance(raw.get('events'), list) else []
+                self.configured = bool(raw.get('configured'))
+                self.last_error = str(raw.get('lastError') or '')
+                self.last_mtime = st.st_mtime
+            return True
+        except Exception as e:
+            print(f'Calendar file reload error: {e}')
+            return False
+
+    def upcoming(self, now_ms):
+        with self.lock:
+            evs = list(self.events)
+        active = [e for e in evs if int(e.get('endMs') or 0) > now_ms]
+        active.sort(key=lambda e: int(e.get('startMs') or 0))
+        return active
+
+    def check_reminder(self, cfg, now_ms):
+        try:
+            rem_min = int((cfg or {}).get('remindMinutes') or 0)
+        except Exception:
+            rem_min = 0
+        if rem_min <= 0:
+            return None
+        window_ms = rem_min * 60 * 1000
+        privacy = bool((cfg or {}).get('privacyMode'))
+        for ev in self.upcoming(now_ms):
+            if ev.get('allDay'):
+                continue
+            eid = str(ev.get('id') or '')
+            start_ms = int(ev.get('startMs') or 0)
+            delta = start_ms - now_ms
+            if eid and eid not in self.reminded_ids and 0 <= delta <= window_ms:
+                self.reminded_ids.add(eid)
+                if len(self.reminded_ids) > 200:
+                    self.reminded_ids = set(list(self.reminded_ids)[-100:])
+                mins_left = max(1, int(round(delta / 60000)))
+                title = 'BUSY' if privacy else str(ev.get('title') or 'EVENT')
+                return {
+                    'id': f'calrem_{eid}',
+                    'icon': 'calendar',
+                    'title': f'IN {mins_left}M',
+                    'body': title[:60],
+                    'color': str(ev.get('color') or '#4f9cff'),
+                    'durationSec': 25,
+                    'createdAtMs': now_ms,
+                }
+        return None
+
+    def render(self, cfg, scroll_tick=0, now_ts=None):
+        self.reload_file()
+        self.display.clear()
+        now = time.time() if now_ts is None else float(now_ts)
+        now_ms = int(now * 1000)
+        now_dt = datetime.fromtimestamp(now, tz=TIMEZONE)
+        privacy = bool((cfg or {}).get('privacyMode'))
+        active = self.upcoming(now_ms)
+        with self.lock:
+            configured = self.configured
+            last_err = self.last_error
+
+        if not active:
+            self.display.draw_icon(NOTIF_ICONS['calendar'], 1, 1, 100, 185, 255)
+            self.display.draw_text('CALENDAR', 8, 1, 165, 200, 240, font=FONT_3X5)
+            if not configured:
+                self.display.draw_text('ADD FEED ON', 4, 13, 160, 170, 185, font=FONT_3X5)
+                self.display.draw_text('EVILTRIVIA', 6, 20, 160, 170, 185, font=FONT_3X5)
+            else:
+                self.display.draw_text('ALL CLEAR', 10, 14, 95, 235, 145, font=FONT_3X5)
+            self.display.draw_status_dot(error=bool(last_err))
+            self.display.show()
+            return
+
+        cur = next((e for e in active if int(e.get('startMs') or 0) <= now_ms), None)
+        primary = cur or active[0]
+        rest = [e for e in active if e is not primary]
+        p_start = int(primary.get('startMs') or 0)
+        p_end = int(primary.get('endMs') or 0)
+        p_col = parse_hex_color(primary.get('color'), (79, 156, 255))
+        p_title = ('BUSY' if privacy else str(primary.get('title') or 'EVENT')).strip() or 'EVENT'
+
+        if cur is not None:
+            left_m = max(1, int((p_end - now_ms) / 60000))
+            hdr = 'ALL DAY' if primary.get('allDay') else f'NOW {left_m}M'
+            hdr_col = (255, 120, 90)
+            dot_col = (255, 70, 60)
+        else:
+            in_m = max(0, int((p_start - now_ms) / 60000))
+            sdt = datetime.fromtimestamp(p_start / 1000.0, tz=TIMEZONE)
+            if in_m < 60:
+                hdr = 'STARTING' if in_m <= 0 else f'IN {in_m}M'
+                hdr_col = (255, 215, 85) if in_m <= 15 else (100, 240, 155)
+            elif sdt.date() == now_dt.date():
+                hdr = f'AT {_fmt_short_time(sdt)}'
+                hdr_col = (120, 200, 255)
+            else:
+                hdr = f'{sdt.strftime("%a").upper()[:3]} {_fmt_short_time(sdt)}'
+                hdr_col = (145, 195, 245)
+            dot_col = hdr_col
+
+        self.display.fill_rect(1, 2, 2, 3, *dot_col)
+        self.display.draw_text(hdr, 5, 1, *hdr_col, font=FONT_3X5)
+        self.display.fill_rect(0, 7, MATRIX_WIDTH, 1, 30, 40, 56)
+
+        # Title with 2px left calendar color bar
+        self.display.fill_rect(0, 9, 2, 12, *p_col)
+        lines = wrap_lines(p_title, MATRIX_WIDTH - 4, FONT_3X5, max_lines=2)
+        if len(wrap_lines(p_title, MATRIX_WIDTH - 4, FONT_3X5, max_lines=4)) > 2:
+            span = text_width(p_title, FONT_3X5) + MATRIX_WIDTH
+            sx = MATRIX_WIDTH - (scroll_tick % max(1, span))
+            self.display.draw_text(p_title, sx, 12, 240, 245, 252, font=FONT_3X5)
+            self.display.fill_rect(0, 9, 3, 12, 0, 0, 0)
+            self.display.fill_rect(0, 9, 2, 12, *p_col)
+        else:
+            for i, line in enumerate(lines):
+                self.display.draw_text(line, 4, 10 + i * 6, 240, 245, 252, font=FONT_3X5)
+
+        if rest:
+            nxt = rest[0]
+            ndt = datetime.fromtimestamp(int(nxt.get('startMs') or 0) / 1000.0, tz=TIMEZONE)
+            ntitle = 'BUSY' if privacy else str(nxt.get('title') or 'EVENT')
+            peek = f'{_fmt_short_time(ndt)} {ntitle}'[:16]
+            self.display.draw_text(peek, 1, 25, 125, 140, 160, font=FONT_3X5)
+
+        self.display.draw_status_dot(error=bool(last_err))
+        self.display.show()
+
+
+def render_timer(display, cfg, now_ts=None):
+    display.clear()
+    cfg = cfg or {}
+    now = time.time() if now_ts is None else float(now_ts)
+    label = str(cfg.get('label') or 'TIMER').upper()[:14]
+    color = parse_hex_color(cfg.get('color'), (79, 156, 255))
+    total = max(1, int(cfg.get('totalSec') or 1500))
+    paused = bool(cfg.get('paused'))
+    end_ms = int(cfg.get('endAtMs') or 0)
+    if paused:
+        rem = max(0, int(cfg.get('remainingSec') or 0))
+    elif end_ms > 0:
+        rem = max(0, int(round((end_ms - now * 1000) / 1000)))
+    else:
+        rem = max(0, int(cfg.get('remainingSec') or total))
+
+    lx = max(0, (MATRIX_WIDTH - text_width(label, FONT_3X5)) // 2)
+    display.draw_text(label, lx, 2, *color, font=FONT_3X5)
+
+    done = (not paused) and end_ms > 0 and rem == 0
+    if done and (now * 1000 - end_ms) < 5 * 60 * 1000:
+        blink = int(now * 2) % 2 == 0
+        txt = 'DONE!'
+        tc = (95, 255, 140) if blink else (255, 220, 75)
+        display.draw_text(txt, max(0, (MATRIX_WIDTH - text_width(txt, FONT)) // 2), 12, *tc, font=FONT)
+    else:
+        if rem >= 86400:
+            days = rem // 86400
+            hrs = (rem % 86400) // 3600
+            txt = f'{days}D {hrs:02d}H'
+        elif rem >= 3600:
+            hrs = rem // 3600
+            mins = (rem % 3600) // 60
+            secs = rem % 60
+            txt = f'{hrs}:{mins:02d}:{secs:02d}'
+        else:
+            mins = rem // 60
+            secs = rem % 60
+            txt = f'{mins:02d}:{secs:02d}'
+        font = FONT if text_width(txt, FONT) <= MATRIX_WIDTH - 4 else FONT_3X5
+        tc = (255, 195, 75) if paused else ((255, 85, 70) if (end_ms > 0 and 0 < rem <= 10) else (240, 245, 252))
+        display.draw_text(txt, max(0, (MATRIX_WIDTH - text_width(txt, font)) // 2), 12, *tc, font=font)
+        if paused:
+            px = max(0, (MATRIX_WIDTH - text_width('PAUSED', FONT_3X5)) // 2)
+            display.draw_text('PAUSED', px, 21, 255, 195, 75, font=FONT_3X5)
+
+    # Progress bar along bottom
+    bar_w = MATRIX_WIDTH - 4
+    display.fill_rect(2, 29, bar_w, 2, 28, 36, 48)
+    frac = 1.0 if done else max(0.0, min(1.0, 1.0 - (rem / total)))
+    fill_w = int(round(bar_w * frac))
+    if fill_w > 0:
+        display.fill_rect(2, 29, fill_w, 2, *((95, 240, 140) if done else color))
+    display.show()
+
+
+def render_desk_status(display, cfg, now_ts=None):
+    display.clear()
+    cfg = cfg or {}
+    now = time.time() if now_ts is None else float(now_ts)
+    title = str(cfg.get('title') or 'ON AIR').upper()[:14]
+    sub = str(cfg.get('subtitle') or '').upper()[:15]
+    color = parse_hex_color(cfg.get('color'), (255, 59, 48))
+    pulse = bool(cfg.get('pulse', True))
+    scale = (0.55 + 0.45 * (1.0 if int(now * 2) % 2 == 0 else 0.0)) if pulse else 0.8
+    fc = (int(color[0] * scale), int(color[1] * scale), int(color[2] * scale))
+
+    # Crisp 1px rounded frame
+    display.fill_rect(1, 0, MATRIX_WIDTH - 2, 1, *fc)
+    display.fill_rect(1, MATRIX_HEIGHT - 1, MATRIX_WIDTH - 2, 1, *fc)
+    display.fill_rect(0, 1, 1, MATRIX_HEIGHT - 2, *fc)
+    display.fill_rect(MATRIX_WIDTH - 1, 1, 1, MATRIX_HEIGHT - 2, *fc)
+
+    if pulse and int(now * 2) % 2 == 0:
+        display.fill_rect(4, 4, 2, 2, *color)
+        display.fill_rect(MATRIX_WIDTH - 6, 4, 2, 2, *color)
+
+    font = FONT if text_width(title, FONT) <= MATRIX_WIDTH - 8 else FONT_3X5
+    ty = 9 if sub else 13
+    tx = max(2, (MATRIX_WIDTH - text_width(title, font)) // 2)
+    display.draw_text(title, tx, ty, *color, font=font)
+    if sub:
+        sx = max(2, (MATRIX_WIDTH - text_width(sub, FONT_3X5)) // 2)
+        display.draw_text(sub, sx, 19, 215, 222, 232, font=FONT_3X5)
+    display.show()
+
+
+def draw_clock_corner_overlay(display, now_dt=None):
+    dt = now_dt or datetime.now(TIMEZONE)
+    h = dt.hour % 12 or 12
+    sep = ':' if dt.second % 2 == 0 else ' '
+    txt = f'{h}{sep}{dt.minute:02d}'
+    tw = text_width(txt, FONT_3X5)
+    x0 = MATRIX_WIDTH - tw - 2
+    display.fill_rect(x0 - 1, 0, tw + 3, 7, 4, 6, 10)
+    display.draw_text(txt, x0, 1, 235, 240, 250, font=FONT_3X5)
+
+
+def render_notification_overlay(display, notif, scroll_tick=0, now_ms=None):
+    now = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    created = int(notif.get('createdAtMs') or 0)
+    dur_ms = max(1000, int(notif.get('durationSec') or 30) * 1000)
+    elapsed = max(0, now - created)
+    rem_frac = max(0.0, min(1.0, 1.0 - elapsed / dur_ms))
+    color = parse_hex_color(notif.get('color'), (79, 156, 255))
+    icon = NOTIF_ICONS.get(str(notif.get('icon') or 'bell').lower(), NOTIF_ICONS['bell'])
+    title = str(notif.get('title') or 'ALERT').upper()[:12]
+    body = str(notif.get('body') or '').strip()
+
+    display.clear()
+    # Bright pulsing border for first 3 seconds, then subtle border
+    flash = elapsed < 3000 and ((elapsed // 250) % 2 == 0)
+    bc = color if flash else (color[0] // 2, color[1] // 2, color[2] // 2)
+    display.fill_rect(0, 0, MATRIX_WIDTH, 1, *bc)
+    display.fill_rect(0, 0, 1, MATRIX_HEIGHT - 1, *bc)
+    display.fill_rect(MATRIX_WIDTH - 1, 0, 1, MATRIX_HEIGHT - 1, *bc)
+
+    display.draw_icon(icon, 3, 3, *color)
+    display.draw_text(title, 10, 3, *color, font=FONT_3X5)
+    display.fill_rect(2, 10, MATRIX_WIDTH - 4, 1, 35, 45, 62)
+
+    if body:
+        lines = wrap_lines(body, MATRIX_WIDTH - 6, FONT_3X5, max_lines=2)
+        if len(wrap_lines(body, MATRIX_WIDTH - 6, FONT_3X5, max_lines=5)) > 2:
+            span = text_width(body, FONT_3X5) + MATRIX_WIDTH
+            sx = MATRIX_WIDTH - (scroll_tick % max(1, span))
+            display.draw_text(body, sx, 16, 240, 245, 252, font=FONT_3X5)
+            display.fill_rect(0, 11, 2, 18, 0, 0, 0)
+            display.fill_rect(MATRIX_WIDTH - 2, 11, 2, 18, 0, 0, 0)
+            display.fill_rect(0, 0, 1, MATRIX_HEIGHT - 1, *bc)
+            display.fill_rect(MATRIX_WIDTH - 1, 0, 1, MATRIX_HEIGHT - 1, *bc)
+        else:
+            sy = 16 if len(lines) == 1 else 13
+            for i, line in enumerate(lines):
+                lx = max(3, (MATRIX_WIDTH - text_width(line, FONT_3X5)) // 2)
+                display.draw_text(line, lx, sy + i * 7, 240, 245, 252, font=FONT_3X5)
+
+    # Draining progress line at y=31
+    fill_w = int(round(MATRIX_WIDTH * rem_frac))
+    if fill_w > 0:
+        display.fill_rect(0, MATRIX_HEIGHT - 1, fill_w, 1, *color)
+    display.show()
 
 
 class BusDisplay:
@@ -974,8 +1808,13 @@ class DisplayController:
         self.subway_fulton = SubwayDisplay(display, 'fulton')
         self.weather = WeatherDisplay(display)
         self.mlb = MLBDisplay(display)
+        self.nfl = NFLDisplay(display)
+        self.calendar = CalendarDisplay(display)
         self.bus = BusDisplay(display)
-        self._last_fetch = {'subway': 0.0, 'weather': 0.0, 'mlb': 0.0, 'bus': 0.0}
+        self.anim = anim_mod.AnimationEngine() if anim_mod else None
+        self._local_notif = None
+        self._active_overlay = False
+        self._last_fetch = {'subway': 0.0, 'weather': 0.0, 'mlb': 0.0, 'nfl': 0.0, 'bus': 0.0}
         self._scroll_tick = 0
         self._last_runtime_write = 0.0
         self._last_screen_rendered = 'subway'
@@ -1005,6 +1844,8 @@ class DisplayController:
                     self._last_fetch['weather'] = 0.0
                 if prev.get('mlb') != merged.get('mlb'):
                     self._last_fetch['mlb'] = 0.0
+                if prev.get('nfl') != merged.get('nfl'):
+                    self._last_fetch['nfl'] = 0.0
                 if prev.get('bus') != merged.get('bus'):
                     self._last_fetch['bus'] = 0.0
             self.display.set_brightness(merged['brightness'])
@@ -1016,7 +1857,7 @@ class DisplayController:
     def cycle_clicker(self):
         with self.lock:
             rot = list(self.state.get('rotateScreens') or DEFAULT_ROTATE_SCREENS)
-            for s in ('subway', 'subway_fulton', 'bus', 'weather', 'mlb', 'clock'):
+            for s in ('subway', 'subway_fulton', 'nfl', 'mlb', 'weather', 'calendar', 'clock', 'animation', 'bus'):
                 if s not in rot:
                     rot.append(s)
             cur = self.local_screen_override or self.state.get('screen', 'subway')
@@ -1059,10 +1900,41 @@ class DisplayController:
                 return nxt, st
         return screen, st
 
+    def _pick_active_notification(self, st, now_ms):
+        n = st.get('notification') or {}
+        if n.get('id') and not n.get('dismissed'):
+            created = int(n.get('createdAtMs') or 0)
+            dur_ms = max(1000, min(600000, int(n.get('durationSec') or 30) * 1000))
+            if created - 60000 <= now_ms < created + dur_ms:
+                return n
+        if self._local_notif:
+            created = int(self._local_notif.get('createdAtMs') or 0)
+            dur_ms = max(1000, int(self._local_notif.get('durationSec') or 25) * 1000)
+            if created <= now_ms < created + dur_ms:
+                return self._local_notif
+            self._local_notif = None
+        rem = self.calendar.check_reminder(st.get('calendar'), now_ms)
+        if rem:
+            self._local_notif = rem
+            return rem
+        return None
+
     def render_once(self):
         self.reload_state_file()
         screen, st = self.effective_screen()
         self.display.set_brightness(st.get('brightness', 60))
+        now_ms = int(time.time() * 1000)
+        if screen != 'off':
+            self.calendar.reload_file()
+            notif = self._pick_active_notification(st, now_ms)
+            if notif is not None:
+                self._active_overlay = True
+                render_notification_overlay(self.display, notif, scroll_tick=self._scroll_tick, now_ms=now_ms)
+                self._scroll_tick += 1
+                self._last_screen_rendered = screen
+                self._maybe_write_runtime(st)
+                return
+        self._active_overlay = False
         if screen == 'off':
             self.display.clear()
             self.display.show()
@@ -1074,6 +1946,20 @@ class DisplayController:
             self.weather.render(st.get('weather', {}))
         elif screen == 'mlb':
             self.mlb.render(st.get('mlb', {}))
+        elif screen == 'nfl':
+            self.nfl.render(st.get('nfl', {}))
+        elif screen == 'calendar':
+            self.calendar.render(st.get('calendar', {}), scroll_tick=self._scroll_tick)
+            self._scroll_tick += 1
+        elif screen == 'timer':
+            render_timer(self.display, st.get('timer', {}))
+        elif screen == 'desk_status':
+            render_desk_status(self.display, st.get('deskStatus', {}))
+        elif screen == 'animation':
+            if self.anim is not None:
+                self.anim.render(self.display, st.get('animation', {}), line_colors=LINE_COLORS, draw_clock_overlay=draw_clock_corner_overlay)
+            else:
+                render_clock(self.display)
         elif screen == 'bus':
             self.bus.render(st.get('bus', {}))
         elif screen == 'clock':
@@ -1097,6 +1983,7 @@ class DisplayController:
                 self.subway_fulton.last_error,
                 self.weather.last_error,
                 self.mlb.last_error,
+                self.nfl.last_error,
                 self.bus.last_error,
             ) if e
         ]
@@ -1107,6 +1994,8 @@ class DisplayController:
             'feedsOnline': bool(self.subway_home.last_ok_ts and (now - self.subway_home.last_ok_ts) < STALE_SUBWAY_SEC),
             'subwayHomeCount': len(self.subway_home.trains),
             'subwayFultonCount': len(self.subway_fulton.trains),
+            'nflCount': len(self.nfl.games),
+            'calendarCount': len(self.calendar.events),
             'weatherTemp': (self.weather.weather or {}).get('temp'),
             'lastError': errors[0] if errors else '',
             'displayPid': os.getpid(),
@@ -1145,6 +2034,10 @@ class DisplayController:
                 if force or (now - self._last_fetch['mlb']) >= MLB_REFRESH_SEC:
                     self.mlb.fetch_standings(st.get('mlb', {}))
                     self._last_fetch['mlb'] = time.time()
+                nfl_ttl = NFL_LIVE_REFRESH_SEC if self.nfl.has_live else NFL_REFRESH_SEC
+                if force or (now - self._last_fetch['nfl']) >= nfl_ttl:
+                    self.nfl.fetch_games()
+                    self._last_fetch['nfl'] = time.time()
                 if force or (now - self._last_fetch['bus']) >= BUS_REFRESH_SEC:
                     self.bus.fetch_buses(st.get('bus', {}))
                     self._last_fetch['bus'] = time.time()
@@ -1160,11 +2053,17 @@ class DisplayController:
             except Exception as e:
                 print(f'Render loop error: {e}')
             with self.lock:
+                cur_scr = self.local_screen_override or self.state.get('screen')
                 scrolling = (
-                    (self.local_screen_override or self.state.get('screen')) == 'message'
-                    and bool(self.state.get('message', {}).get('scroll'))
+                    self._active_overlay
+                    or cur_scr == 'calendar'
+                    or (cur_scr == 'message' and bool(self.state.get('message', {}).get('scroll')))
                 )
-            time.sleep(0.06 if scrolling else 0.25)
+                anim_cfg = self.state.get('animation', {})
+            if cur_scr == 'animation' and anim_mod is not None and not self._active_overlay:
+                time.sleep(anim_mod.AnimationEngine.frame_interval(anim_cfg))
+            else:
+                time.sleep(0.06 if scrolling else 0.25)
 
 
 def clicker_listener(controller):

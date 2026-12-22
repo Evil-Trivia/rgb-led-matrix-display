@@ -37,12 +37,14 @@ REPO_DIR = os.environ.get(
 STATE_PATH = os.environ.get('SUBWAY_CLOCK_STATE_PATH', '/tmp/subway_clock_state.json')
 RUNTIME_PATH = os.environ.get('SUBWAY_CLOCK_RUNTIME_PATH', '/tmp/subway_clock_runtime.json')
 REFRESH_TRIGGER_PATH = os.environ.get('SUBWAY_CLOCK_REFRESH_PATH', '/tmp/subway_clock_refresh')
+CALENDAR_PATH = os.environ.get('SUBWAY_CLOCK_CALENDAR_PATH', '/tmp/subway_clock_calendar.json')
 LAST_CMD_PATH = os.path.expanduser('~/.config/subway-clock/last_command_id')
 
 TOKEN_REFRESH_SEC = 50 * 60
 HEARTBEAT_SEC = 30
 FALLBACK_POLL_SEC = 60
 AUTO_UPDATE_CHECK_SEC = 300
+CALENDAR_SYNC_SEC = 300
 ALLOWED_WIFI_PROFILES = frozenset({'piwifi', 'Google-Guest-Legacy'})
 SAFE_CMD_ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,80}$')
 
@@ -132,6 +134,8 @@ class ClockAgent:
         self.cached_root = {}
         self.last_cmd_id = load_last_command_id()
         self.last_auto_update_check = 0.0
+        self.last_calendar_sync = 0.0
+        self.last_calendar_version = None
         self.started_at = time.time()
         self._active_resp = None
 
@@ -213,6 +217,10 @@ class ClockAgent:
             command = self.cached_root.get('command')
         if isinstance(state, dict) and (not parts or parts[0] == 'state'):
             atomic_write_json(STATE_PATH, state, mode=0o644)
+            cal_ver = (state.get('calendar') or {}).get('version')
+            if cal_ver is not None and cal_ver != self.last_calendar_version:
+                self.last_calendar_version = cal_ver
+                threading.Thread(target=self.sync_calendar, kwargs={'force': True}, daemon=True).start()
         if isinstance(command, dict) and (not parts or parts[0] == 'command'):
             self.maybe_handle_command(command)
 
@@ -282,6 +290,7 @@ class ClockAgent:
                 os.chmod(REFRESH_TRIGGER_PATH, 0o644)
             except OSError:
                 pass
+            threading.Thread(target=self.sync_calendar, kwargs={'force': True}, daemon=True).start()
             self.ack_command(cmd_id, action, True, 'Refresh triggered')
             return
         if action == 'restart_display':
@@ -335,6 +344,8 @@ class ClockAgent:
             'subwayHomeCount': runtime.get('subwayHomeCount', 0),
             'subwayFultonCount': runtime.get('subwayFultonCount', 0),
             'weatherTemp': runtime.get('weatherTemp'),
+            'nflCount': runtime.get('nflCount', 0),
+            'calendarCount': runtime.get('calendarCount', 0),
             'lastError': runtime.get('lastError', ''),
             'displayPid': runtime.get('displayPid'),
             'uptimeSec': runtime.get('uptimeSec', int(time.time() - self.started_at)),
@@ -362,9 +373,32 @@ class ClockAgent:
                 print(f'Auto-update: {local_sha[:7]} -> {remote_sha[:7]}')
                 self.maybe_handle_command({'id': f'auto_{remote_sha[:10]}', 'action': 'pull_and_restart'})
 
+    def sync_calendar(self, force=False):
+        now = time.time()
+        if not force and (now - self.last_calendar_sync) < CALENDAR_SYNC_SEC:
+            return
+        self.last_calendar_sync = now
+        try:
+            url = f'{self.api_base}/subway-clock/device-calendar' + ('?force=1' if force else '')
+            r = requests.get(url, headers={'Authorization': f'Bearer {self.device_token}'}, timeout=15)
+            if r.status_code == 404:
+                return
+            r.raise_for_status()
+            data = r.json()
+            if isinstance(data, dict) and data.get('ok'):
+                atomic_write_json(CALENDAR_PATH, {
+                    'configured': bool(data.get('configured')),
+                    'events': data.get('events') or [],
+                    'lastError': data.get('lastError') or '',
+                    'syncedAtMs': int(time.time() * 1000),
+                }, mode=0o644)
+        except Exception as e:
+            print(f'Calendar sync error: {e}')
+
     def heartbeat_loop(self):
         while True:
             self.send_heartbeat()
+            self.sync_calendar(force=False)
             self.maybe_auto_update()
             time.sleep(HEARTBEAT_SEC)
 
