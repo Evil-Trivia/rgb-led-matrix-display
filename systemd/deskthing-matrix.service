@@ -1,0 +1,16 @@
+[Unit]
+Description=DeskThing RGB Matrix (pi_display_clean)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/bin/python3 /home/grahamlitten/rgb-led-matrix-display/pi_display_clean.py
+WorkingDirectory=/home/grahamlitten/rgb-led-matrix-display
+Restart=on-failure
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target
