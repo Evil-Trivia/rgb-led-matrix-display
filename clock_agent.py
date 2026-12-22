@@ -133,6 +133,7 @@ class ClockAgent:
         self.last_cmd_id = load_last_command_id()
         self.last_auto_update_check = 0.0
         self.started_at = time.time()
+        self._active_resp = None
 
     def ensure_id_token(self, force=False):
         with self.lock:
@@ -307,6 +308,7 @@ class ClockAgent:
             self.ack_command(cmd_id, action, True, f'Switching Wi-Fi to {ssid}...')
             time.sleep(1)
             run_cmd(['sudo', '-n', '/usr/bin/nmcli', 'connection', 'up', ssid], timeout=30)
+            self._close_stream()
             return
         if action == 'reboot':
             self.ack_command(cmd_id, action, True, 'Rebooting Pi...')
@@ -366,6 +368,16 @@ class ClockAgent:
             self.maybe_auto_update()
             time.sleep(HEARTBEAT_SEC)
 
+    def _close_stream(self):
+        with self.lock:
+            resp = self._active_resp
+            self._active_resp = None
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
+
     def stream_loop(self):
         backoff = 2
         while True:
@@ -373,16 +385,23 @@ class ClockAgent:
                 tok = self.ensure_id_token()
                 url = f'{self.rtdb_url}/subwayClock.json?auth={urllib.parse.quote(tok)}'
                 print('Connecting to Firebase RTDB SSE stream...')
-                with requests.get(url, headers={'Accept': 'text/event-stream'}, stream=True, timeout=(15, 75)) as resp:
+                # chunk_size=1 is required: requests defaults to 512 bytes, which
+                # stalls tiny RTDB SSE events for 30-75s waiting to fill the buffer.
+                # Firebase sends keep-alive every 30s, so a 45s read timeout detects
+                # dropped Wi-Fi links promptly.
+                with requests.get(url, headers={'Accept': 'text/event-stream'}, stream=True, timeout=(15, 45)) as resp:
+                    with self.lock:
+                        self._active_resp = resp
                     if resp.status_code == 401:
                         self.ensure_id_token(force=True)
                         continue
                     resp.raise_for_status()
                     backoff = 2
                     event_name = None
-                    for raw_line in resp.iter_lines(decode_unicode=True):
-                        if raw_line is None:
+                    for raw_bytes in resp.iter_lines(chunk_size=1, decode_unicode=False):
+                        if not raw_bytes:
                             continue
+                        raw_line = raw_bytes.decode('utf-8', errors='replace')
                         if raw_line.startswith('event:'):
                             event_name = raw_line[6:].strip()
                         elif raw_line.startswith('data:'):
@@ -405,6 +424,9 @@ class ClockAgent:
                     pass
                 time.sleep(backoff)
                 backoff = min(60, backoff * 2)
+            finally:
+                with self.lock:
+                    self._active_resp = None
 
 
 def main():
